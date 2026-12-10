@@ -1,7 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import { AlertCircle, CheckCircle2, GitFork, Loader2, Mail, X } from "lucide-react";
+import GyraMark from "@/app/components/GyraMark";
+import { isSupabaseConfigured, supabase } from "@/app/supabase";
 import { ConnectorsModal } from "./ConnectorsModal";
 import { ModelEndpointModal } from "./ModelEndpointModal";
 import {
@@ -19,6 +22,7 @@ import {
   mapVpsProjectsToPrototypeProjects,
   parseAgUiSseEvents,
   resolveLiveProviderHeaders,
+  setWorkspaceUserAuthToken,
   workspaceClientHeaders,
   type VpsFileRecord,
   type VpsWorkspaceBootstrap,
@@ -55,9 +59,194 @@ import {
   type WorkspaceFile,
 } from "../data/prototypeEngine";
 import { ForgeDirection } from "../directions/ForgeDirection";
+import type { SyncedGyraAccount } from "../directions/directionTypes";
+
+function slugifyMainProject(name: string, id: string): string {
+  const cleanName = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 28);
+  const shortId = id.replace(/[^a-zA-Z0-9]/g, "").slice(0, 6).toLowerCase();
+  return `${cleanName || "project"}-${shortId || "gyra"}`;
+}
 
 export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onViewCurrentSite?: () => void }) {
   void _onViewCurrentSite;
+  const router = useRouter();
+
+  const [authPhase, setAuthPhase] = useState<"checking" | "authenticated" | "unauthenticated">(
+    () => (isSupabaseConfigured ? "checking" : "authenticated"),
+  );
+  const [gyraAccount, setGyraAccount] = useState<SyncedGyraAccount | null>(null);
+  const [syncedMainProjectSlug, setSyncedMainProjectSlug] = useState<string | undefined>(undefined);
+
+  const redirectToMainLogin = useCallback(() => {
+    setWorkspaceUserAuthToken(null);
+    setAuthPhase("unauthenticated");
+    if (typeof window !== "undefined") {
+      const currentPath = `${window.location.pathname}${window.location.search}`;
+      router.replace(`/login?redirect=${encodeURIComponent(currentPath || "/coding")}`);
+    } else {
+      router.replace("/login?redirect=%2Fcoding");
+    }
+  }, [router]);
+
+  // Strict Main-Project Login Sync: require Gyra authentication whenever Supabase is configured (gyra.ng)
+  useEffect(() => {
+    if (!isSupabaseConfigured) {
+      setAuthPhase("authenticated");
+      return;
+    }
+
+    let active = true;
+
+    const syncAuthenticatedSession = async () => {
+      try {
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+
+        if (!active) return;
+
+        if (!session?.access_token || !user) {
+          redirectToMainLogin();
+          return;
+        }
+
+        setWorkspaceUserAuthToken(session.access_token);
+
+        const displayName =
+          (user.user_metadata?.full_name as string | undefined) ||
+          (user.user_metadata?.name as string | undefined) ||
+          (user.email ? user.email.split("@")[0] : "Gyra Developer");
+
+        let isSuper = false;
+        let planLabel = "Free";
+        try {
+          const subRes = await fetch("/api/v1/subscription/status", {
+            headers: { Authorization: `Bearer ${session.access_token}` },
+          });
+          if (subRes.ok) {
+            const sub = (await subRes.json()) as { isSuperGyra?: boolean; plan?: string };
+            isSuper = Boolean(sub?.isSuperGyra);
+            planLabel = isSuper ? "SuperGyra" : "Free";
+          }
+        } catch {
+          // keep default Free label
+        }
+
+        if (!active) return;
+        setGyraAccount({
+          id: user.id,
+          email: user.email,
+          displayName,
+          isSuper,
+          planLabel,
+        });
+
+        // Sync main Gyra Project (/projects/[id] -> /coding?projectId=<uuid>) + user's main Gyra projects
+        const params =
+          typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+        const mainProjectId = params?.get("projectId")?.trim();
+        if (mainProjectId) {
+          try {
+            const { data: mainProj } = await supabase
+              .from("projects")
+              .select("id, name, instructions")
+              .eq("id", mainProjectId)
+              .maybeSingle();
+            if (mainProj && active) {
+              const targetSlug = slugifyMainProject(
+                String(mainProj.name || "gyra-project"),
+                String(mainProj.id),
+              );
+              await fetch("/api/coding/live/workspace", {
+                method: "POST",
+                headers: workspaceClientHeaders(),
+                body: JSON.stringify({
+                  action: "create_project",
+                  name: targetSlug,
+                  template: "web_app",
+                }),
+              }).catch(() => null);
+
+              if (typeof mainProj.instructions === "string" && mainProj.instructions.trim()) {
+                await fetch("/api/coding/live/workspace", {
+                  method: "POST",
+                  headers: workspaceClientHeaders(),
+                  body: JSON.stringify({
+                    action: "write_file",
+                    project: targetSlug,
+                    path: "GYRA.md",
+                    content: `# ${String(mainProj.name)}\n\n## Project Instructions\n${mainProj.instructions.trim()}\n`,
+                  }),
+                }).catch(() => null);
+              }
+
+              const { data: projFiles } = await supabase
+                .from("project_files")
+                .select("name, content")
+                .eq("project_id", mainProjectId);
+              if (Array.isArray(projFiles)) {
+                for (const pf of projFiles) {
+                  if (pf && typeof pf.name === "string" && typeof pf.content === "string") {
+                    const safeName = pf.name.replace(/^\/+/, "");
+                    if (safeName) {
+                      await fetch("/api/coding/live/workspace", {
+                        method: "POST",
+                        headers: workspaceClientHeaders(),
+                        body: JSON.stringify({
+                          action: "write_file",
+                          project: targetSlug,
+                          path: safeName,
+                          content: pf.content,
+                        }),
+                      }).catch(() => null);
+                    }
+                  }
+                }
+              }
+
+              if (active) {
+                setSyncedMainProjectSlug(targetSlug);
+              }
+            }
+          } catch {
+            // ignore optional main-project file sync error
+          }
+        }
+
+        if (active) {
+          setAuthPhase("authenticated");
+        }
+      } catch {
+        if (active) redirectToMainLogin();
+      }
+    };
+
+    void syncAuthenticatedSession();
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (!active) return;
+      if (event === "SIGNED_OUT" || !nextSession?.access_token) {
+        redirectToMainLogin();
+        return;
+      }
+      setWorkspaceUserAuthToken(nextSession.access_token);
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, [redirectToMainLogin]);
 
   const initialLive = useMemo(() => createInitialLiveState(), []);
 
@@ -179,16 +368,24 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
   const hydrateVpsWorkspace = useCallback(
     async (requestedSlug?: string) => {
       try {
-        await fetch("/api/coding/live/session", {
+        const sessRes = await fetch("/api/coding/live/session", {
           method: "POST",
           headers: workspaceClientHeaders(),
         }).catch(() => null);
+        if (sessRes && sessRes.status === 401 && isSupabaseConfigured) {
+          redirectToMainLogin();
+          return null;
+        }
 
         const query = requestedSlug ? `?project=${encodeURIComponent(requestedSlug)}` : "";
         const res = await fetch(`/api/coding/live/workspace${query}`, {
           headers: workspaceClientHeaders(),
           cache: "no-store",
         });
+        if (res.status === 401 && isSupabaseConfigured) {
+          redirectToMainLogin();
+          return null;
+        }
         if (!res.ok) return null;
         const data = (await res.json()) as VpsWorkspaceBootstrap;
         if (!data.ok || !Array.isArray(data.projects) || data.projects.length === 0) return null;
@@ -301,7 +498,7 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
         return null;
       }
     },
-    [],
+    [redirectToMainLogin],
   );
 
   // Persist conversations & settings automatically once streaming finishes (never serialize mid-stream)
@@ -334,6 +531,7 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
   }, [activeConversationId, activeProject.slug, conversations, runs, settings]);
 
   useEffect(() => {
+    if (authPhase !== "authenticated") return;
     let cancelled = false;
     const params =
       typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
@@ -341,7 +539,7 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
     if (qSurface === "dashboard" || qSurface === "projects" || qSurface === "workspace") {
       setSurface(qSurface);
     }
-    const qProject = params?.get("project") ?? undefined;
+    const qProject = syncedMainProjectSlug || params?.get("project") || undefined;
     const qShare = params?.get("share")?.trim() || "";
 
     if (qShare) {
@@ -349,8 +547,12 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
         try {
           const res = await fetch(
             `/api/coding/live/share?id=${encodeURIComponent(qShare)}`,
-            { cache: "no-store" },
+            { headers: workspaceClientHeaders(), cache: "no-store" },
           );
+          if (res.status === 401 && isSupabaseConfigured) {
+            redirectToMainLogin();
+            return;
+          }
           const data = (await res.json()) as {
             ok?: boolean;
             error?: string;
@@ -382,7 +584,7 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
         window.clearTimeout(timer);
       }
     };
-  }, [hydrateVpsWorkspace]);
+  }, [authPhase, hydrateVpsWorkspace, redirectToMainLogin, syncedMainProjectSlug]);
 
   const handleCloneIncomingShare = useCallback(async () => {
     if (!incomingShare) return;
@@ -859,19 +1061,19 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
   );
 
   const handleSubmitPrompt = useCallback(
-    (prompt: string, mode: ExecutionMode) => {
+    (prompt: string, mode: ExecutionMode, resumeRunId?: string) => {
       const trimmed = prompt.trim();
       if (!trimmed) return;
 
       // Explicit Guided Q&A slash trigger
-      if (/^\/ask\b/i.test(trimmed)) {
+      if (!resumeRunId && /^\/ask\b/i.test(trimmed)) {
         setQuestionFlow(INITIAL_QUESTION_FLOW);
         notify("Opened Guided Q&A — pick your choices and I will build it.");
         return;
       }
 
       const currentModel = models.find((m) => m.id === activeModelId) ?? models[0];
-      const runId = `run-${Date.now()}`;
+      const runId = resumeRunId || `run-${Date.now()}`;
       const convId = activeConversationId;
 
       const pendingRun = createPendingLiveAgentRun({
@@ -882,12 +1084,24 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
       });
 
       // Direct shell command shortcut (!ls, !npm test, etc.) executes live on VPS immediately
-      if (trimmed.startsWith("!")) {
+      if (!resumeRunId && trimmed.startsWith("!")) {
         const command = trimmed.slice(1).trim();
         if (!command) return;
 
+        const shellCallId = `${runId}-sh`;
+        const startedShellRun = applyAgUiEventToRun(
+          pendingRun,
+          {
+            type: "TOOL_CALL_START",
+            toolCallId: shellCallId,
+            toolName: "run_command",
+            args: { command },
+          },
+          activeProject.slug,
+        );
+
         setRuns((prev) => {
-          const next = [pendingRun, ...prev];
+          const next = [startedShellRun, ...prev];
           syncConversationRuns(convId, next, trimmed);
           return next;
         });
@@ -950,39 +1164,30 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
                 : `Command \`${command}\` exited with code \`${exitCode}\`.`;
 
             setRuns((prev) => {
-              const next: AgentRun[] = prev.map((r) =>
-                r.id === runId
-                  ? {
-                      ...r,
-                      status: "completed" as const,
-                      summary,
-                      plainEnglishSummary: summary,
-                      steps: [
-                        {
-                          id: `${runId}-sh`,
-                          title: `Ran ${command}`,
-                          kind: "command" as const,
-                          status: "done" as const,
-                          detail: `Exit ${exitCode}`,
-                          durationSec: 1,
-                          targetTab: "terminal" as const,
-                        },
-                      ],
-                      inlinePreviews: [
-                        {
-                          id: `prev-sh-${runId}`,
-                          kind: "terminal" as const,
-                          command,
-                          cwd: `/workspace/${activeProject.slug}`,
-                          exitCode,
-                          durationMs: 250,
-                          lines: outText.split("\n").slice(0, 10),
-                          ctaLabel: "Open Terminal",
-                        },
-                      ],
-                    }
-                  : r,
-              );
+              const next: AgentRun[] = prev.map((r) => {
+                if (r.id !== runId) return r;
+                let updated = applyAgUiEventToRun(
+                  r,
+                  {
+                    type: "TOOL_CALL_RESULT",
+                    toolCallId: shellCallId,
+                    toolName: "run_command",
+                    result: {
+                      command,
+                      stdout: outText,
+                      exitCode,
+                      durationMs: 250,
+                    },
+                  },
+                  activeProject.slug,
+                );
+                updated = applyAgUiEventToRun(
+                  updated,
+                  { type: "TEXT_MESSAGE_CONTENT", delta: summary },
+                  activeProject.slug,
+                );
+                return applyAgUiEventToRun(updated, { type: "RUN_FINISHED" }, activeProject.slug);
+              });
               syncConversationRuns(convId, next);
               return next;
             });
@@ -991,12 +1196,7 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
             setRuns((prev) => {
               const next = prev.map((r) =>
                 r.id === runId
-                  ? {
-                      ...r,
-                      status: "completed" as const,
-                      summary: msg,
-                      plainEnglishSummary: msg,
-                    }
+                  ? applyAgUiEventToRun(r, { type: "RUN_ERROR", message: msg }, activeProject.slug)
                   : r,
               );
               syncConversationRuns(convId, next);
@@ -1046,8 +1246,27 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
         return parts.join("\n");
       };
 
+      const existingResumeRun = resumeRunId
+        ? scopedConvRuns.find((r) => r.id === resumeRunId)
+        : undefined;
+      const priorRunsForHistory = resumeRunId
+        ? scopedConvRuns.filter((r) => r.id !== resumeRunId)
+        : scopedConvRuns;
+      const resumedPartialContext =
+        existingResumeRun && (existingResumeRun.steps.length > 0 || existingResumeRun.summary.trim().length > 0)
+          ? [
+              { role: "user", content: existingResumeRun.prompt },
+              { role: "assistant", content: formatHistoricalAssistantTurn(existingResumeRun) },
+              {
+                role: "user",
+                content:
+                  "Continue and complete the remaining work cleanly from where the previous run was interrupted, without repeating already completed steps.",
+              },
+            ]
+          : [{ role: "user", content: trimmed }];
+
       const historyMessages = [
-        ...[...scopedConvRuns]
+        ...[...priorRunsForHistory]
           .reverse()
           .flatMap((r) => {
             const assistantText = formatHistoricalAssistantTurn(r);
@@ -1056,12 +1275,23 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
               ...(assistantText ? [{ role: "assistant", content: assistantText }] : []),
             ];
           }),
-        { role: "user", content: trimmed },
+        ...resumedPartialContext,
       ].slice(-44);
 
       setRuns((prev) => {
-        const next = [pendingRun, ...prev];
-        syncConversationRuns(convId, next, trimmed);
+        const next = resumeRunId
+          ? prev.map((r) =>
+              r.id === resumeRunId
+                ? {
+                    ...r,
+                    status: "running" as const,
+                    errorMessage: undefined,
+                    timelineItems: (r.timelineItems ?? []).filter((it) => it.kind !== "error"),
+                  }
+                : r,
+            )
+          : [pendingRun, ...prev];
+        syncConversationRuns(convId, next, resumeRunId ? undefined : trimmed);
         return next;
       });
       setActiveRunId(runId);
@@ -1093,6 +1323,11 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
             }),
           });
 
+          if (res.status === 401 && isSupabaseConfigured) {
+            redirectToMainLogin();
+            return;
+          }
+
           if (res.status === 503) {
             const info = (await res.json().catch(() => ({}))) as { error?: string };
             const msg =
@@ -1101,12 +1336,7 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
             setRuns((prev) => {
               const next = prev.map((r) =>
                 r.id === runId
-                  ? {
-                      ...r,
-                      status: "completed" as const,
-                      summary: msg,
-                      plainEnglishSummary: msg,
-                    }
+                  ? applyAgUiEventToRun(r, { type: "RUN_ERROR", message: msg }, activeProject.slug)
                   : r,
               );
               syncConversationRuns(convId, next);
@@ -1122,12 +1352,7 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
             setRuns((prev) => {
               const next = prev.map((r) =>
                 r.id === runId
-                  ? {
-                      ...r,
-                      status: "completed" as const,
-                      summary: msg,
-                      plainEnglishSummary: msg,
-                    }
+                  ? applyAgUiEventToRun(r, { type: "RUN_ERROR", message: msg }, activeProject.slug)
                   : r,
               );
               syncConversationRuns(convId, next);
@@ -1399,14 +1624,7 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
           setRuns((prev) => {
             const next = prev.map((r) =>
               r.id === runId && r.status === "running"
-                ? {
-                    ...r,
-                    status: "completed" as const,
-                    summary: r.summary || "Completed workspace operations.",
-                    steps: r.steps.map((s) =>
-                      s.status === "running" ? { ...s, status: "done" as const } : s,
-                    ),
-                  }
+                ? applyAgUiEventToRun(r, { type: "RUN_FINISHED" }, activeProject.slug)
                 : r,
             );
             syncConversationRuns(convId, next);
@@ -1422,14 +1640,7 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
           setRuns((prev) => {
             const next = prev.map((r) =>
               r.id === runId
-                ? {
-                    ...r,
-                    status: "error" as const,
-                    summary: r.summary ? `${r.summary}\n\n${msg}` : msg,
-                    steps: r.steps.map((s) =>
-                      s.status === "running" ? { ...s, status: "done" as const } : s,
-                    ),
-                  }
+                ? applyAgUiEventToRun(r, { type: "RUN_ERROR", message: msg }, activeProject.slug)
                 : r,
             );
             syncConversationRuns(convId, next);
@@ -1470,21 +1681,27 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
   const handleStopRun = useCallback(
     (runId: string) => {
       abortControllerRef.current?.abort();
-      setRuns((prev) =>
-        prev.map((r) =>
+      setRuns((prev) => {
+        const next = prev.map((r) =>
           r.id === runId
-            ? {
-                ...r,
-                status: "error",
-                summary: r.summary || "Stopped.",
-                steps: r.steps.map((s) => (s.status === "running" ? { ...s, status: "done" } : s)),
-              }
+            ? applyAgUiEventToRun(r, { type: "RUN_ERROR", message: "Stopped." }, activeProject.slug)
             : r,
-        ),
-      );
+        );
+        syncConversationRuns(activeConversationId, next);
+        return next;
+      });
       notify("Stopped active agent run.");
     },
-    [notify],
+    [activeConversationId, activeProject.slug, notify, syncConversationRuns],
+  );
+
+  const handleRetryRun = useCallback(
+    (runId: string) => {
+      const target = runs.find((r) => r.id === runId);
+      if (!target) return;
+      handleSubmitPrompt(target.prompt, target.mode, runId);
+    },
+    [handleSubmitPrompt, runs],
   );
 
   const handleUpdateFile = useCallback(
@@ -2053,7 +2270,18 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
     [activeProject.slug, activeProjectId, persistFileToVps],
   );
 
+  const handleSignOutGyra = useCallback(async () => {
+    setWorkspaceUserAuthToken(null);
+    if (isSupabaseConfigured) {
+      await supabase.auth.signOut().catch(() => null);
+    }
+    router.replace("/login?redirect=%2Fcoding");
+  }, [router]);
+
   const sharedProps = {
+    gyraAccount,
+    onGoToMainDashboard: () => router.push("/dashboard"),
+    onSignOutGyra: isSupabaseConfigured ? () => void handleSignOutGyra() : undefined,
     surface,
     onChangeSurface: setSurface,
     projects,
@@ -2090,7 +2318,8 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
     runs,
     activeRunId,
     onSelectRun: setActiveRunId,
-    onSubmitPrompt: handleSubmitPrompt,
+    onSubmitPrompt: (p: string, m: ExecutionMode) => handleSubmitPrompt(p, m),
+    onRetryRun: handleRetryRun,
     onApprovePlan: handleApprovePlan,
     onStopRun: handleStopRun,
     appliedDiffIds,
@@ -2131,6 +2360,25 @@ export function DesignLabShell({ onViewCurrentSite: _onViewCurrentSite }: { onVi
     onOpenSettings: () => setSettingsOpen(true),
     onNotify: notify,
   };
+
+  if (authPhase !== "authenticated") {
+    return (
+      <div className="flex h-dvh w-full max-w-[100vw] flex-col items-center justify-center gap-3 overflow-hidden bg-[#0A0B0E] px-6 text-center text-white">
+        <GyraMark size={42} />
+        <div className="inline-flex items-center gap-2 text-sm font-medium text-zinc-200">
+          <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+          <span>
+            {authPhase === "unauthenticated"
+              ? "Redirecting to Gyra sign-in…"
+              : "Syncing your Gyra account & workspaces…"}
+          </span>
+        </div>
+        <p className="max-w-xs text-xs text-zinc-500">
+          Sign in with your Gyra account to access isolated coding sandboxes and live previews.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-dvh w-full max-w-[100vw] flex-col overflow-hidden overflow-x-hidden bg-[#0A0B0E] text-white">

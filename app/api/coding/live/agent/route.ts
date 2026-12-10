@@ -74,10 +74,13 @@ import {
 } from "@/app/lib/coding/processManager";
 import {
   assertConversationProjectAccess,
+  assignProjectOwner,
+  canUserAccessProject,
   createVpsProjectOnDisk,
   createWorkspaceDirectoryOnDisk,
   deleteWorkspaceFileOnDisk,
   editWorkspaceFileOnDisk,
+  getUserDefaultProjectSlug,
   listConversationProjectsOnDisk,
   listWorkspaceDirectoriesOnDisk,
   readWorkspaceFileRange,
@@ -311,7 +314,20 @@ export async function POST(req: Request) {
       messages?: IncomingAgentMessage[];
     };
 
-    const slug = sanitizeProjectSlug(body.project || "gyra-starter");
+    const scopedUserId = guard.ctx.userId;
+    const defaultSlug = scopedUserId
+      ? getUserDefaultProjectSlug(scopedUserId)
+      : "gyra-starter";
+    let slug = sanitizeProjectSlug(
+      body.project && (!scopedUserId || body.project !== "gyra-starter")
+        ? body.project
+        : defaultSlug,
+    );
+    if (scopedUserId && !canUserAccessProject(scopedUserId, slug)) {
+      slug = defaultSlug;
+      createVpsProjectOnDisk(slug);
+      assignProjectOwner(slug, scopedUserId);
+    }
     const conversationId = sanitizeConversationId(body.conversationId);
     const allowCrossProject = Boolean(body.allowCrossProject);
     if (conversationId) {
@@ -593,14 +609,12 @@ export async function POST(req: Request) {
 
           const callId = existingCallId || `tc-${normalizedName}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
           emittedAnyOutput = true;
-          if (!existingCallId) {
-            send({
-              type: EventType.TOOL_CALL_START,
-              toolCallId: callId,
-              toolName: normalizedName,
-              args: safePublicArgs,
-            });
-          }
+          send({
+            type: EventType.TOOL_CALL_START,
+            toolCallId: callId,
+            toolName: normalizedName,
+            args: safePublicArgs,
+          });
 
           const finishTool = (resultObj: Record<string, unknown>, textReturn: string) => {
             const ok = resultObj.ok !== false && resultObj.passed !== false;
@@ -633,6 +647,9 @@ export async function POST(req: Request) {
                     : "web_app";
                 const shouldActivate = args.setActive !== false;
                 const created = createVpsProjectOnDisk(rawName, tmpl);
+                if (scopedUserId) {
+                  assignProjectOwner(created.slug, scopedUserId);
+                }
                 if (conversationId) {
                   registerProjectInConversation(conversationId, created.slug, {
                     setActive: shouldActivate,
@@ -1490,6 +1507,7 @@ export async function POST(req: Request) {
                     path: res.path,
                     additions: res.additions,
                     deletions: res.deletions,
+                    diff: res.diff,
                     appliedHunks: res.appliedHunks,
                   },
                   `Edited /workspace/${targetSlug}/${res.path} (+${res.additions} -${res.deletions}) [${tierSummary}]\n${res.diff.slice(0, 4_000)}`,
@@ -2170,17 +2188,25 @@ export async function POST(req: Request) {
 
                   const emitPrelimFromCallBuf = (buf: string) => {
                     if (!prelimToolName) {
-                      const tm = /"tool"\s*:\s*"([^"]+)"/.exec(buf);
+                      const tm = /"(?:tool|name)"\s*:\s*"([^"]+)"/.exec(buf);
                       if (tm) {
                         const candidateTool = tm[1];
                         const pm = /"path"\s*:\s*"([^"]+)"/.exec(buf);
                         const cm = /"command"\s*:\s*"([^"]+)"/.exec(buf);
-                        const needsPathOrCmd =
+                        const qm = /"query"\s*:\s*"([^"]+)"/.exec(buf);
+                        const um = /"url"\s*:\s*"([^"]+)"/.exec(buf);
+                        const needsPrimaryTarget =
                           candidateTool === "write_file" ||
                           candidateTool === "edit_file" ||
+                          candidateTool === "multi_edit_file" ||
                           candidateTool === "read_file" ||
-                          candidateTool === "run_command";
-                        if (needsPathOrCmd && !pm && !cm && buf.length < 72) {
+                          candidateTool === "delete_file" ||
+                          candidateTool === "run_command" ||
+                          candidateTool === "web_search" ||
+                          candidateTool === "search_code" ||
+                          candidateTool === "crawl_url" ||
+                          candidateTool === "browser_navigate";
+                        if (needsPrimaryTarget && !pm && !cm && !qm && !um && buf.length < 140) {
                           return;
                         }
                         prelimToolName = candidateTool;
@@ -2193,6 +2219,8 @@ export async function POST(req: Request) {
                           args: {
                             ...(pm ? { path: pm[1] } : {}),
                             ...(cm ? { command: cm[1] } : {}),
+                            ...(qm ? { query: qm[1] } : {}),
+                            ...(um ? { url: um[1] } : {}),
                           },
                         });
                       }

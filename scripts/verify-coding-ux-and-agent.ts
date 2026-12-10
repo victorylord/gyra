@@ -14,6 +14,16 @@ import {
   applyAgUiEventToRun,
   createPendingLiveAgentRun,
 } from "@/app/design-lab/data/liveWorkspaceAdapter";
+import { guardCodingRoute, isMainProjectLoginEnforced } from "@/app/lib/coding/authGuard";
+import {
+  VPS_WORKSPACES_ROOT,
+  assignProjectOwner,
+  canUserAccessProject,
+  createVpsProjectOnDisk,
+  getUserDefaultProjectSlug,
+  resolveProjectRoot,
+} from "@/app/lib/coding/vpsFs";
+import fs from "node:fs";
 
 let passed = 0;
 function test(name: string, fn: () => void) {
@@ -232,4 +242,172 @@ test("applyAgUiEventToRun creates interactive URL preview cards for manage_previ
   assert.ok(kinds.includes("browser"), "browser_navigate produced browser card");
 });
 
+await (async () => {
+  assert.ok(fs.existsSync(VPS_WORKSPACES_ROOT), "VPS_WORKSPACES_ROOT should exist and be writable");
+
+  // Main-project login gate enforcement when bridged from gyra.ng (or when Supabase is configured)
+  const unauthBridgedReq = new Request("https://gyra.ng/api/coding/live/workspace", {
+    method: "GET",
+    headers: {
+      "x-gyra-client": "gyra-forge",
+      "x-gyra-supabase-url": "https://abcdefghijklm.supabase.co",
+      "x-gyra-supabase-anon": "public-anon-token",
+    },
+  });
+  assert.equal(isMainProjectLoginEnforced(unauthBridgedReq), true);
+  const guardRes = await guardCodingRoute(unauthBridgedReq, { bucket: "test-auth" });
+  assert.equal(guardRes.ok, false, "Unauthenticated request must be blocked when main login is enforced");
+  if (!guardRes.ok) {
+    assert.equal(guardRes.response.status, 401);
+    const errJson = (await guardRes.response.json()) as { code?: string };
+    assert.equal(errJson.code, "login_required");
+  }
+  passed += 1;
+  console.log("  [PASS] Main-project Supabase login gate blocks unauthenticated requests with 401 login_required");
+
+  // Per-user workspace isolation check
+  const userA = "user-alpha-11112222";
+  const userB = "user-bravo-33334444";
+  const slugA = getUserDefaultProjectSlug(userA);
+  createVpsProjectOnDisk(slugA);
+  assignProjectOwner(slugA, userA);
+  assert.equal(canUserAccessProject(userA, slugA), true);
+  assert.equal(canUserAccessProject(userB, slugA), false, "User B must not access User A workspace");
+  fs.rmSync(resolveProjectRoot(slugA), { recursive: true, force: true });
+  passed += 1;
+  console.log("  [PASS] Per-user workspace ownership isolates workspaces across Gyra user accounts");
+
+  // Chronological top-to-bottom timeline interleaving, empty-arg filtering, URL deduplication, and bottom error freezing
+  let chronoRun = createPendingLiveAgentRun({
+    id: "run-chrono",
+    prompt: "Audit and patch server",
+    mode: "build",
+    modelLabel: "Gyra Max",
+  });
+
+  // 1) Thought #1
+  chronoRun = applyAgUiEventToRun(chronoRun, {
+    type: "CUSTOM",
+    name: "gyra:reasoning_delta",
+    value: { delta: "Inspecting entry files before patching webhook handler." },
+  });
+
+  // 2) Back-to-back Reads merge into `Read src/a.ts, src/b.ts`
+  chronoRun = applyAgUiEventToRun(chronoRun, {
+    type: "TOOL_CALL_START",
+    toolCallId: "tc-r1",
+    toolName: "read_file",
+    args: { path: "src/a.ts" },
+  });
+  chronoRun = applyAgUiEventToRun(chronoRun, {
+    type: "TOOL_CALL_RESULT",
+    toolCallId: "tc-r1",
+    toolName: "read_file",
+    result: { path: "src/a.ts", range: "1-40" },
+  });
+  chronoRun = applyAgUiEventToRun(chronoRun, {
+    type: "TOOL_CALL_START",
+    toolCallId: "tc-r2",
+    toolName: "read_file",
+    args: { path: "src/b.ts" },
+  });
+  chronoRun = applyAgUiEventToRun(chronoRun, {
+    type: "TOOL_CALL_RESULT",
+    toolCallId: "tc-r2",
+    toolName: "read_file",
+    result: { path: "src/b.ts", range: "1-20" },
+  });
+
+  // 3) Empty partial args on `web_search` MUST NOT emit blank `Research: ""` row until query arrives!
+  chronoRun = applyAgUiEventToRun(chronoRun, {
+    type: "TOOL_CALL_START",
+    toolCallId: "tc-ws-empty",
+    toolName: "web_search",
+    args: {},
+  });
+  assert.equal(
+    (chronoRun.timelineItems ?? []).some((i) => i.kind === "tool" && i.id === "tc-ws-empty"),
+    false,
+    "Empty partial web_search args must not render a blank noise row",
+  );
+  chronoRun = applyAgUiEventToRun(chronoRun, {
+    type: "TOOL_CALL_ARGS",
+    toolCallId: "tc-ws-empty",
+    delta: '{"query":"telegram bot api 9.0"}',
+  });
+  assert.equal(
+    (chronoRun.timelineItems ?? []).some(
+      (i) => i.kind === "tool" && i.id === "tc-ws-empty" && i.target === "telegram bot api 9.0",
+    ),
+    true,
+    "Once query arrives in TOOL_CALL_ARGS, Research row materializes with clean query",
+  );
+  chronoRun = applyAgUiEventToRun(chronoRun, {
+    type: "TOOL_CALL_RESULT",
+    toolCallId: "tc-ws-empty",
+    toolName: "web_search",
+    result: {
+      ok: true,
+      query: "telegram bot api 9.0",
+      results: [
+        { title: "Bot API", url: "https://core.telegram.org/bots/api" },
+        { title: "Bot API Dup", url: "https://core.telegram.org/bots/api/" },
+      ],
+    },
+  });
+  const wsItem = (chronoRun.timelineItems ?? []).find((i) => i.id === "tc-ws-empty");
+  assert.ok(wsItem && wsItem.kind === "tool" && wsItem.inlineArtifact?.kind === "url_result");
+  assert.equal(wsItem.inlineArtifact.items?.length, 1, "Duplicate source URLs must be deduplicated");
+
+  // 4) Second Thought after tool execution appends as a NEW chronological Thought item (seq > Research)!
+  chronoRun = applyAgUiEventToRun(chronoRun, {
+    type: "CUSTOM",
+    name: "gyra:reasoning_delta",
+    value: { delta: "Now patching src/server.ts with verified webhook handler." },
+  });
+
+  // 5) Edit with unifiedDiff attached inline
+  chronoRun = applyAgUiEventToRun(chronoRun, {
+    type: "TOOL_CALL_START",
+    toolCallId: "tc-ed1",
+    toolName: "edit_file",
+    args: { path: "src/server.ts" },
+  });
+  chronoRun = applyAgUiEventToRun(chronoRun, {
+    type: "TOOL_CALL_RESULT",
+    toolCallId: "tc-ed1",
+    toolName: "edit_file",
+    result: {
+      ok: true,
+      path: "src/server.ts",
+      additions: 2,
+      deletions: 1,
+      diff: "@@ -1,2 +1,3 @@\n-const oldPort = 3000;\n+const port = 4100;\n+console.log(port);",
+    },
+  });
+
+  // 6) Mid-run error freezes all completed rows above and appends error at the VERY BOTTOM
+  chronoRun = applyAgUiEventToRun(chronoRun, {
+    type: "RUN_ERROR",
+    message: "503 upstream saturation",
+  });
+
+  const finalItems = chronoRun.timelineItems ?? [];
+  const kindsSeq = finalItems.map((i) => (i.kind === "tool" ? `${i.kind}:${i.label}` : i.kind));
+  assert.deepEqual(kindsSeq, [
+    "thought",
+    "tool:Read",
+    "tool:Research",
+    "thought",
+    "tool:Edit",
+    "error",
+  ]);
+  for (let i = 1; i < finalItems.length; i++) {
+    assert.ok(finalItems[i].seq > finalItems[i - 1].seq, "Timeline seq must strictly increase top-to-bottom");
+  }
+  passed += 1;
+  console.log("  [PASS] Strict top-to-bottom chronological timeline interleaving, empty-arg filtering, URL dedup & bottom error freeze verified");
+})();
+
 console.log(`\nALL ${passed} UNIT & ADAPTER INTEGRATION TESTS PASSED!`);
+process.exit(0);

@@ -17,7 +17,18 @@ import type {
   WorkspaceFile,
 } from "../data/prototypeEngine";
 
+export interface SyncedGyraAccount {
+  id: string;
+  email?: string;
+  displayName: string;
+  isSuper?: boolean;
+  planLabel: string;
+}
+
 export interface DirectionSharedProps {
+  gyraAccount?: SyncedGyraAccount | null;
+  onGoToMainDashboard?: () => void;
+  onSignOutGyra?: () => void;
   surface: ViewSurface;
   onChangeSurface: (surface: ViewSurface) => void;
   projects: PrototypeProject[];
@@ -58,6 +69,7 @@ export interface DirectionSharedProps {
   activeRunId: string;
   onSelectRun: (runId: string) => void;
   onSubmitPrompt: (prompt: string, mode: ExecutionMode) => void;
+  onRetryRun?: (runId: string) => void;
   onApprovePlan: (runId: string, approvedSteps?: string[]) => void;
   onStopRun: (runId: string) => void;
   browserUrl: string;

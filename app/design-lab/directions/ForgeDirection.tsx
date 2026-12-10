@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  ArrowDown,
   ArrowLeft,
   Blocks,
   Bot,
@@ -21,6 +22,7 @@ import {
   Globe,
   Home,
   LayoutGrid,
+  LogOut,
   Maximize2,
   MessageSquare,
   Minimize2,
@@ -85,6 +87,9 @@ type DesktopWorkspaceLayout = "chat" | "stage" | "split";
  */
 export function ForgeDirection(props: DirectionSharedProps) {
   const {
+    gyraAccount,
+    onGoToMainDashboard,
+    onSignOutGyra,
     surface,
     onChangeSurface,
     projects,
@@ -118,6 +123,7 @@ export function ForgeDirection(props: DirectionSharedProps) {
     onChangeTab,
     runs,
     onSubmitPrompt,
+    onRetryRun,
     onApprovePlan,
     onStopRun,
     appliedDiffIds,
@@ -181,24 +187,61 @@ export function ForgeDirection(props: DirectionSharedProps) {
   >("agent");
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const prevRunCountRef = useRef<number>(runs.length);
+  const isFollowingBottomRef = useRef<boolean>(true);
+  const lastScrollTopRef = useRef<number>(0);
+  const touchStartYRef = useRef<number | null>(null);
+  const isProgrammaticScrollRef = useRef<boolean>(false);
+  const [detachedFromBottom, setDetachedFromBottom] = useState(false);
 
   const activeRun = runs[0];
-  const streamSignature = `${runs.length}:${activeRun?.steps.length ?? 0}:${Math.floor((activeRun?.thoughtTrace.text.length ?? 0) / 40)}:${Math.floor((activeRun?.summary.length ?? 0) / 60)}`;
+  const timelineCount = activeRun?.timelineItems?.length ?? activeRun?.steps.length ?? 0;
+  const streamSignature = `${runs.length}:${timelineCount}:${Math.floor((activeRun?.thoughtTrace.text.length ?? 0) / 36)}:${Math.floor((activeRun?.summary.length ?? 0) / 48)}:${activeRun?.status ?? "idle"}`;
 
+  const pinScrollToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
+    const scroller = chatScrollRef.current;
+    if (!scroller) return;
+    isProgrammaticScrollRef.current = true;
+    if (behavior === "smooth") {
+      scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+    } else {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+    lastScrollTopRef.current = scroller.scrollTop;
+    window.requestAnimationFrame(() => {
+      isProgrammaticScrollRef.current = false;
+    });
+  }, []);
+
+  const reattachBottomFollow = useCallback(
+    (behavior: ScrollBehavior = "smooth") => {
+      isFollowingBottomRef.current = true;
+      setDetachedFromBottom(false);
+      pinScrollToBottom(behavior);
+    },
+    [pinScrollToBottom],
+  );
+
+  // Follow bottom on new runs & streaming updates ONLY while sticky bottom-follow is active
   useEffect(() => {
     const autoScroll = settings.autoScrollChat ?? true;
     const scroller = chatScrollRef.current;
     if (!autoScroll || !scroller) return;
-    if (runs.length > prevRunCountRef.current || activeRun?.status === "running") {
-      scroller.scrollTo({
-        top: scroller.scrollHeight,
-        behavior: runs.length > prevRunCountRef.current ? "smooth" : "auto",
-      });
-    }
-    prevRunCountRef.current = runs.length;
-  }, [activeRun?.status, runs.length, settings.autoScrollChat, streamSignature]);
 
-  // Keep viewport smoothly pinned to bottom during 60fps lazy token streaming unless user scrolled up
+    const isNewRun = runs.length > prevRunCountRef.current;
+    prevRunCountRef.current = runs.length;
+
+    if (isNewRun) {
+      isFollowingBottomRef.current = true;
+      pinScrollToBottom("smooth");
+      return;
+    }
+
+    if (isFollowingBottomRef.current) {
+      pinScrollToBottom("auto");
+    }
+  }, [pinScrollToBottom, runs.length, settings.autoScrollChat, streamSignature]);
+
+  // Keep viewport smoothly locked to bottom as inline diffs, code blocks, and prose grow — unless user scrolled up
   useEffect(() => {
     const autoScroll = settings.autoScrollChat ?? true;
     const scroller = chatScrollRef.current;
@@ -206,14 +249,13 @@ export function ForgeDirection(props: DirectionSharedProps) {
     if (!autoScroll || !scroller || !content || typeof ResizeObserver === "undefined") return;
 
     const ro = new ResizeObserver(() => {
-      const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      if (distanceFromBottom < 140) {
-        scroller.scrollTop = scroller.scrollHeight;
+      if (isFollowingBottomRef.current) {
+        pinScrollToBottom("auto");
       }
     });
     ro.observe(content);
     return () => ro.disconnect();
-  }, [runs.length, settings.autoScrollChat]);
+  }, [pinScrollToBottom, runs.length, settings.autoScrollChat]);
 
   // Extendable slide-to-close dimensions: Left Conversations sidebar + Right Workspace panel
   const [explorerWidth, setExplorerWidth] = useState(258);
@@ -398,6 +440,8 @@ export function ForgeDirection(props: DirectionSharedProps) {
     : "bg-[#111216] text-white hover:bg-[#23252C]";
 
   const submitFromComposer = (prompt: string, mode: ExecutionMode) => {
+    isFollowingBottomRef.current = true;
+    setDetachedFromBottom(false);
     onSubmitPrompt(prompt, mode);
     if (surface !== "workspace") onChangeSurface("workspace");
   };
@@ -1064,8 +1108,78 @@ export function ForgeDirection(props: DirectionSharedProps) {
                   )}
                 </div>
 
-                {/* Bottom-Left Pinned Footer: Settings & Custom Cloud Sandbox Switcher (no native <select>) */}
+                {/* Bottom-Left Pinned Footer: Synced Gyra Account, Settings & Custom Cloud Sandbox Switcher */}
                 <div className={`shrink-0 border-t p-2 space-y-1.5 ${border}`}>
+                  {gyraAccount && (
+                    <div
+                      className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2 ${
+                        dark
+                          ? "border-white/[0.08] bg-white/[0.03]"
+                          : "border-black/[0.08] bg-white"
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span
+                          className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-bold uppercase ${
+                            dark
+                              ? "bg-sky-500/20 text-sky-300 border border-sky-400/30"
+                              : "bg-sky-100 text-[#1D4ED8] border border-sky-300"
+                          }`}
+                        >
+                          {(gyraAccount.displayName[0] || "G").toUpperCase()}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="truncate text-[12px] font-semibold">
+                              {gyraAccount.displayName}
+                            </span>
+                            <span
+                              className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${
+                                gyraAccount.isSuper
+                                  ? "bg-amber-500/18 text-amber-300"
+                                  : dark
+                                    ? "bg-white/[0.08] text-zinc-400"
+                                    : "bg-zinc-100 text-zinc-600"
+                              }`}
+                            >
+                              {gyraAccount.planLabel}
+                            </span>
+                          </div>
+                          {gyraAccount.email && (
+                            <div className={`truncate text-[10.5px] ${muted}`}>
+                              {gyraAccount.email}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      {onSignOutGyra && (
+                        <button
+                          type="button"
+                          onClick={onSignOutGyra}
+                          title="Sign out of Gyra"
+                          aria-label="Sign out of Gyra"
+                          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg cursor-pointer transition-colors ${ghostBtn}`}
+                        >
+                          <LogOut className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {onGoToMainDashboard && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onGoToMainDashboard();
+                        if (window.innerWidth < 768) setExplorerOpen(false);
+                      }}
+                      className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium cursor-pointer transition-colors ${ghostBtn}`}
+                    >
+                      <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                      <span>Main Gyra Chat</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => {
@@ -1149,9 +1263,47 @@ export function ForgeDirection(props: DirectionSharedProps) {
               mobilePane === "agent" ? "flex" : "hidden"
             } ${
               workspaceLayout === "stage" ? "md:hidden" : "md:flex md:flex-1"
-            } w-full max-w-[100vw] min-w-0 flex-1 min-h-0 flex-col overflow-hidden overflow-x-hidden ${bgMain}`}
+            } relative w-full max-w-[100vw] min-w-0 flex-1 min-h-0 flex-col overflow-hidden overflow-x-hidden ${bgMain}`}
           >
-            <div ref={chatScrollRef} className="w-full max-w-full min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-3.5 py-5 sm:px-6 sm:py-6">
+            <div
+              ref={chatScrollRef}
+              onWheel={(e) => {
+                if (e.deltaY < -2) {
+                  isFollowingBottomRef.current = false;
+                  setDetachedFromBottom(true);
+                }
+              }}
+              onTouchStart={(e) => {
+                touchStartYRef.current = e.touches[0]?.clientY ?? null;
+              }}
+              onTouchMove={(e) => {
+                const startY = touchStartYRef.current;
+                const currY = e.touches[0]?.clientY;
+                if (startY !== null && currY !== undefined && currY - startY > 10) {
+                  isFollowingBottomRef.current = false;
+                  setDetachedFromBottom(true);
+                }
+              }}
+              onScroll={(e) => {
+                const scroller = e.currentTarget;
+                const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+                if (dist <= 36) {
+                  if (!isFollowingBottomRef.current || detachedFromBottom) {
+                    isFollowingBottomRef.current = true;
+                    setDetachedFromBottom(false);
+                  }
+                } else if (
+                  !isProgrammaticScrollRef.current &&
+                  scroller.scrollTop < lastScrollTopRef.current - 6 &&
+                  dist > 64
+                ) {
+                  isFollowingBottomRef.current = false;
+                  setDetachedFromBottom(true);
+                }
+                lastScrollTopRef.current = scroller.scrollTop;
+              }}
+              className="w-full max-w-full min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-3.5 py-5 sm:px-6 sm:py-6"
+            >
               {runs.length === 0 ? (
                 /* Live Action-Triggering Gyra Launch Canvas */
                 <div className="mx-auto flex min-h-full w-full max-w-[680px] flex-col items-center justify-center py-8 sm:py-12">
@@ -1387,6 +1539,15 @@ export function ForgeDirection(props: DirectionSharedProps) {
                         defaultClarity={settings.responseClarity ?? "plain"}
                         showInlinePreviews={settings.streamPreviewCards ?? true}
                         projectSlug={activeProject.slug}
+                        onRetryRun={
+                          onRetryRun
+                            ? (rid) => {
+                                isFollowingBottomRef.current = true;
+                                setDetachedFromBottom(false);
+                                onRetryRun(rid);
+                              }
+                            : undefined
+                        }
                         onRetryPrompt={(prompt, mode) => submitFromComposer(prompt, mode)}
                         onOpenModelManager={onOpenModelManager}
                       />
@@ -1395,6 +1556,25 @@ export function ForgeDirection(props: DirectionSharedProps) {
                 </div>
               )}
             </div>
+
+            {/* Floating "Follow Live / Jump to Bottom" Pill when User Scrolls Up Mid-Stream */}
+            {detachedFromBottom && runs.length > 0 && (
+              <div className="pointer-events-none flex justify-center px-4 -mt-9 mb-1 z-20">
+                <button
+                  type="button"
+                  data-follow-bottom-btn="true"
+                  onClick={() => reattachBottomFollow("smooth")}
+                  className={`pointer-events-auto inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11.5px] font-semibold shadow-lg backdrop-blur-md cursor-pointer transition-all touch-manipulation active:scale-[0.98] ${
+                    dark
+                      ? "border-sky-400/35 bg-[#12151E]/95 text-sky-200 hover:border-sky-400/60 hover:text-white"
+                      : "border-slate-300 bg-white/95 text-slate-800 hover:bg-slate-50"
+                  }`}
+                >
+                  <ArrowDown className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                  <span>{activeRun?.status === "running" ? "Follow live" : "Jump to bottom"}</span>
+                </button>
+              </div>
+            )}
 
             {/* Smart Context-Aware Suggestions + Guided Q&A + Fluid Obsidian Prompt Composer */}
             <div className="shrink-0 w-full max-w-full overflow-x-hidden px-3 pb-3 pt-1 sm:px-5 sm:pb-4 min-w-0">
